@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "wechat": {
+      "command": "python3",
+      "args": ["/opt/wechat-opencode-bridge/wechat-mcp-server.py"],
+      "env": {
+        "OPENCODE_URL": "http://localhost:4096",
+        "GATEWAY_PORT": "4100",
+        "WECHAT_MODEL_ID": "claude-sonnet-4.6",
+        "WECHAT_PROVIDER_ID": "github-copilot"
+      }
+    }
+  }
+}
