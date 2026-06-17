@@ -8,15 +8,11 @@ WeChat Setup GUI — Windows 二维码图片登录窗口
 依赖: pip install qrcode Pillow
 """
 
-import os
 import sys
 import json
-import time
-import base64
 import urllib.parse
 from pathlib import Path
 from datetime import datetime
-from io import BytesIO
 
 import qrcode
 import tkinter as tk
@@ -74,7 +70,7 @@ class SetupGUI:
 
     # ── 二维码生成 ──
 
-    def make_qr_image(self, content: str) -> ImageTk.PhotoImage:
+    def make_qr_pil_image(self, content: str) -> Image.Image:
         qr = qrcode.QRCode(
             version=1,
             error_correction=qrcode.constants.ERROR_CORRECT_M,
@@ -84,8 +80,7 @@ class SetupGUI:
         qr.add_data(content)
         qr.make(fit=True)
         img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
-        img = img.resize((350, 350), Image.LANCZOS)
-        return ImageTk.PhotoImage(img)
+        return img.resize((350, 350), Image.LANCZOS)
 
     # ── 主流程 ──
 
@@ -115,18 +110,18 @@ class SetupGUI:
         self.qrcode_value = qr_resp["qrcode"]
         qr_content = qr_resp["qrcode_img_content"]
 
-        # 生成二维码图片
-        qr_photo = self.make_qr_image(qr_content)
+        # 先生成 PIL Image（不需要 tk root）
+        qr_pil_image = self.make_qr_pil_image(qr_content)
 
         # 创建 tkinter 窗口
-        self._build_window(qr_photo)
+        self._build_window(qr_pil_image)
 
         # 启动轮询
         self.window.after(500, self._poll_loop)
 
         self.window.mainloop()
 
-    def _build_window(self, qr_photo: ImageTk.PhotoImage):
+    def _build_window(self, qr_pil_image: Image.Image):
         self.window = tk.Tk()
         self.window.title("微信扫码登录")
         self.window.resizable(False, False)
@@ -138,7 +133,8 @@ class SetupGUI:
         y = (self.window.winfo_screenheight() - h) // 2
         self.window.geometry(f"{w}x{h}+{x}+{y}")
 
-        # 二维码图片
+        # 二维码图片（在 root 窗口创建后才能转 PhotoImage）
+        qr_photo = ImageTk.PhotoImage(qr_pil_image)
         qr_label = tk.Label(self.window, image=qr_photo)
         qr_label.image = qr_photo  # 保持引用防止被 GC
         qr_label.pack(pady=(15, 5))
