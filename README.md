@@ -77,14 +77,23 @@ sudo loginctl enable-linger $(whoami)
 
 ## OpenCode 配置
 
-在 OpenCode 的 MCP 配置中（`~/.config/opencode/opencode.json`）添加：
+在 OpenCode 的配置文件中（`opencode.json`）添加 wechat MCP server：
 
 ```json
 {
-  "mcpServers": {
+  "mcp": {
     "wechat": {
-      "command": "python",
-      "args": ["/path/to/wechat-mcp-server.py"]
+      "type": "local",
+      "command": [
+        "python",
+        "/path/to/wechat-mcp-server.py"
+      ],
+      "env": {
+        "OPENCODE_URL": "http://localhost:4096",
+        "GATEWAY_PORT": "4100",
+        "WECHAT_MODEL_ID": "claude-sonnet-4.6",
+        "WECHAT_PROVIDER_ID": "github-copilot"
+      }
     }
   }
 }
