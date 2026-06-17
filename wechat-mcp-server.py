@@ -12,6 +12,7 @@ import sys
 import time
 import uuid
 import io
+import aiohttp
 from aiohttp import web
 from fastmcp import FastMCP
 
