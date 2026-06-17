@@ -83,7 +83,7 @@ sudo loginctl enable-linger $(whoami)
 {
   "mcpServers": {
     "wechat": {
-      "command": "python3",
+      "command": "python",
       "args": ["/path/to/wechat-mcp-server.py"]
     }
   }
@@ -99,6 +99,7 @@ sudo loginctl enable-linger $(whoami)
 - `wechat_send(conversation_id, text)` — 向指定会话发送消息
 - `wechat_conversations()` — 列出所有活跃会话
 - `wechat_history(conversation_id, limit=20)` — 查看消息历史
+- `wechat_setup(force=False)` — 触发微信扫码登录（Windows 弹窗）
 
 ### 微信中回复
 

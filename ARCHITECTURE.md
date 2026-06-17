@@ -36,9 +36,10 @@
               │  │ HTTP Gateway    │  │ MCP stdio Server     │   │
               │  │ port 4100       │  │ (FastMCP)            │   │
               │  │                 │  │                      │   │
-              │  │ POST /api/chat  │  │ wechat_send          │   │
-              │  │ GET /health     │  │ wechat_conversations │   │
-              │  │ GET /share-qr   │  │ wechat_history       │   │
+│  │ POST /api/chat  │  │ wechat_send          │   │
+               │  │ GET /health     │  │ wechat_conversations │   │
+               │  │ GET /share-qr   │  │ wechat_history       │   │
+               │  │                 │  │ wechat_setup         │   │
               │  └────────┬────────┘  └──────────────────────┘   │
               └───────────┼──────────────────────────────────────┘
                           │ OpenCode REST API (port 4096)

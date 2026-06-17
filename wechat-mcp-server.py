@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
 WeChat ↔ OpenCode MCP Server
-- MCP stdio: 暴露 wechat_send / wechat_conversations / wechat_history 工具给 OpenCode
+- MCP stdio: 暴露 wechat_send / wechat_conversations / wechat_history / wechat_setup 工具给 OpenCode
 - HTTP (port 4100): 接收 wechat-mcp daemon 的 claw SSE 请求，调用 OpenCode REST API
 """
 
 import asyncio
 import json
 import os
+import sys
 import time
 import uuid
 import io
@@ -21,6 +22,8 @@ WECHAT_MODEL = {
     "providerID": os.environ.get("WECHAT_PROVIDER_ID", "github-copilot"),
 }
 SESSIONS_FILE = os.path.expanduser("~/.wechat-mcp/adapter-sessions.json")
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+SETUP_GUI_SCRIPT = os.path.join(SCRIPT_DIR, "wechat-setup-gui.py")
 
 conversation_sessions: dict[str, str] = {}
 message_history: dict[str, list] = {}
@@ -259,7 +262,7 @@ async def start_gateway(loop: asyncio.AbstractEventLoop):
             raise
 
 
-mcp = FastMCP("wechat-opencode", instructions="通过此工具与微信对话交互")
+mcp = FastMCP("wechat-opencode", instructions="通过此工具与微信对话交互，支持发送消息、查看会话、管理登录")
 
 
 @mcp.tool()
@@ -299,8 +302,77 @@ def wechat_history(conversation_id: str, limit: int = 20) -> list[dict]:
     return history[-limit:]
 
 
+@mcp.tool()
+async def wechat_setup(force: bool = False) -> str:
+    """
+    触发微信扫码登录。在 Windows 上弹出二维码窗口，用户扫码后自动保存凭证。
+    调用后等待用户扫码完成，返回登录结果。
+    Args:
+        force: 是否强制重新登录（忽略已有凭证）
+    """
+    if not os.path.exists(SETUP_GUI_SCRIPT):
+        return "错误: 找不到 wechat-setup-gui.py，请确保文件在同一目录下"
+
+    cmd = [sys.executable, SETUP_GUI_SCRIPT, "--json-output"]
+    if force:
+        cmd.append("--force")
+
+    log(f"启动微信登录子进程: {' '.join(cmd)}")
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=600
+            )
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return "错误: 登录超时（超过 10 分钟），请重试"
+
+        output = stdout.decode("utf-8").strip()
+        err_output = stderr.decode("utf-8").strip()
+
+        if proc.returncode != 0:
+            log(f"子进程退出码: {proc.returncode}")
+            if err_output:
+                log(f"stderr: {err_output}")
+            try:
+                data = json.loads(output)
+                return f"登录失败: {data.get('message', data.get('error', '未知错误'))}"
+            except json.JSONDecodeError:
+                return f"登录失败: {output or err_output or '未知错误'}"
+
+        try:
+            data = json.loads(output)
+        except json.JSONDecodeError:
+            log(f"无法解析子进程输出: {output}")
+            return f"无法解析登录结果: {output[:200]}"
+
+        if data.get("success"):
+            if data.get("skipped"):
+                return f"已有有效凭证 (Account: {data.get('accountId')})，无需重新登录。如需强制重新登录请设置 force=True"
+            return (
+                f"微信登录成功！\n"
+                f"  Account ID: {data.get('accountId')}\n"
+                f"  User ID:    {data.get('userId', 'N/A')}"
+            )
+        else:
+            return f"登录失败: {data.get('message', data.get('error', '未知错误'))}"
+
+    except FileNotFoundError:
+        return f"错误: 找不到 Python 解释器 ({sys.executable})"
+    except Exception as e:
+        log(f"wechat_setup 异常: {e}")
+        return f"登录过程异常: {e}"
+
+
 async def _main():
-    import sys
     gateway_only = "--gateway-only" in sys.argv
     await start_gateway(asyncio.get_event_loop())
     if gateway_only:
