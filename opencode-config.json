@@ -6,7 +6,8 @@
         "python",
         "E:/opencode_mcp/wechat-opencode-bridge-main/wechat-mcp-server.py"
       ],
-      "env": {
+      "enabled": true,
+      "environment": {
         "OPENCODE_URL": "http://localhost:4096",
         "GATEWAY_PORT": "4100",
         "WECHAT_MODEL_ID": "agnes-2.0-flash",

@@ -88,7 +88,8 @@ sudo loginctl enable-linger $(whoami)
         "python",
         "/path/to/wechat-mcp-server.py"
       ],
-      "env": {
+      "enabled": true,
+      "environment": {
         "OPENCODE_URL": "http://localhost:4096",
         "GATEWAY_PORT": "4100",
         "WECHAT_MODEL_ID": "claude-sonnet-4.6",

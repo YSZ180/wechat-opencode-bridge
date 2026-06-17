@@ -32,7 +32,7 @@ conversation_locks: dict[str, asyncio.Lock] = {}
 
 
 def log(msg: str):
-    print(f"[wechat-mcp-server] {msg}", flush=True)
+    print(f"[wechat-mcp-server] {msg}", flush=True, file=sys.stderr)
 
 
 def load_sessions():
