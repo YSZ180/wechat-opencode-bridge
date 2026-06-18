@@ -23,6 +23,7 @@ WECHAT_MODEL = {
     "providerID": os.environ.get("WECHAT_PROVIDER_ID", "github-copilot"),
 }
 SESSIONS_FILE = os.path.expanduser("~/.wechat-mcp/adapter-sessions.json")
+CREDENTIALS_FILE = os.path.expanduser("~/.wechat-mcp/credentials.json")
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SETUP_GUI_SCRIPT = os.path.join(SCRIPT_DIR, "wechat-setup-gui.py")
 
@@ -311,6 +312,19 @@ async def wechat_setup(force: bool = False) -> str:
     Args:
         force: 是否强制重新登录（忽略已有凭证）
     """
+    if not force:
+        try:
+            if os.path.exists(CREDENTIALS_FILE):
+                with open(CREDENTIALS_FILE) as f:
+                    cred = json.load(f)
+                if cred.get("accountId"):
+                    return (
+                        f"已有有效凭证 (Account: {cred.get('accountId')})，"
+                        f"无需重新登录。如需强制重新登录请设置 force=True"
+                    )
+        except Exception:
+            pass
+
     if not os.path.exists(SETUP_GUI_SCRIPT):
         return "错误: 找不到 wechat-setup-gui.py，请确保文件在同一目录下"
 
@@ -356,8 +370,6 @@ async def wechat_setup(force: bool = False) -> str:
             return f"无法解析登录结果: {output[:200]}"
 
         if data.get("success"):
-            if data.get("skipped"):
-                return f"已有有效凭证 (Account: {data.get('accountId')})，无需重新登录。如需强制重新登录请设置 force=True"
             return (
                 f"微信登录成功！\n"
                 f"  Account ID: {data.get('accountId')}\n"
