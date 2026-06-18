@@ -36,13 +36,13 @@
               │  │ HTTP Gateway    │  │ MCP stdio Server     │   │
               │  │ port 4100       │  │ (FastMCP)            │   │
               │  │                 │  │                      │   │
-│  │ POST /api/chat  │  │ wechat_send          │   │
-               │  │ GET /health     │  │ wechat_conversations │   │
-               │  │ GET /share-qr   │  │ wechat_history       │   │
-               │  │                 │  │ wechat_setup         │   │
+              │  │ POST /api/chat  │  │ wechat_send          │   │
+              │  │ GET /health     │  │ wechat_conversations │   │
+              │  │ GET /share-qr   │  │ wechat_history       │   │
+              │  │                 │  │ wechat_setup         │   │
               │  └────────┬────────┘  └──────────────────────┘   │
               └───────────┼──────────────────────────────────────┘
-                          │ OpenCode REST API (port 4096)
+                          │ OpenCode REST API (动态端口)
               ┌───────────▼──────────────────────────────────────┐
               │              OpenCode                             │
               │  - REST API: /session, /prompt_async, /message   │
@@ -64,12 +64,14 @@
 7. agent 模式为 gateway → 调用 bridgeToGateway()
 8. bridgeToGateway POST 到 http://localhost:4100/api/chat
 9. wechat-mcp-server.py 解析 claw SSE 请求
-10. 调用 OpenCode REST API: POST /session/{id}/prompt_async
-11. 轮询 OpenCode session 状态，等待完成
-12. 读取 OpenCode 回复消息
-13. 以 SSE 格式返回给 daemon (start→content→done)
-14. daemon 收到完整回复后调用 sendTextMessage()
-15. iLink API 将消息发送回微信用户
+10. 自动发现 OpenCode REST API 端口和凭据
+11. 自动查找当前活跃 session（有有效 workspace 的）
+12. 复用活跃 session，调用 POST /session/{id}/prompt_async
+13. 轮询等待 AI 回复完成
+14. 读取 OpenCode 回复消息
+15. 以 SSE 格式返回给 daemon (start→content→done)
+16. daemon 收到完整回复后调用 sendTextMessage()
+17. iLink API 将消息发送回微信用户
 ```
 
 ### 出站（OpenCode → 微信）
@@ -81,6 +83,38 @@
 4. daemon 调用 iLink sendmessage API
 5. 微信用户收到消息
 ```
+
+## 自动发现机制
+
+### OpenCode REST API 端口
+
+`wechat-mcp-server.py` 在启动时自动执行以下步骤：
+
+1. **命令行参数** — 检查 `--opencode-url` 参数
+2. **环境变量** — 检查 `OPENCODE_URL` 环境变量
+3. **自动发现** — 通过 `netstat` 查找 OpenCode 进程监听的 127.0.0.1 端口
+4. **默认值** — 使用 `http://localhost:4096`
+
+```python
+# 自动发现逻辑（_find_opencode_port 函数）
+# Windows: 通过 Get-Process + netstat 查找
+# Linux: 通过 ss -tlnp 查找
+```
+
+### OpenCode API 凭据
+
+1. **命令行参数** — 检查 `--opencode-user` 和 `--opencode-pass`
+2. **环境变量** — 检查 `OPENCODE_SERVER_USERNAME` 和 `OPENCODE_SERVER_PASSWORD`
+3. **默认值** — 用户名 `opencode`，密码为空
+
+### 活跃 Session 复用
+
+`wechat-mcp-server.py` 不会创建新 session，而是**复用** OpenCode 前端当前活跃的 session：
+
+1. 遍历所有 session，找第一个 `directory` 有效的
+2. 排除 `C:\Users\<用户名>` 和 `Users/` 开头的无效路径
+3. 获取该 session 的 `agent` 类型（plan/build/explore）
+4. 所有微信消息都发送到该 session
 
 ## 关键数据结构
 
@@ -111,6 +145,49 @@
 }
 ```
 
+## 可配置参数
+
+### 环境变量
+
+| 变量名 | 默认值 | 说明 |
+|--------|--------|------|
+| `OPENCODE_URL` | 自动发现 | OpenCode REST API 地址 |
+| `GATEWAY_PORT` | `4100` | HTTP 网关监听端口 |
+| `WECHAT_MODEL_ID` | `DeepSeek-V4-Pro` | AI 模型 ID |
+| `WECHAT_PROVIDER_ID` | `aedfewfwegfergertge` | AI Provider ID |
+| `OPENCODE_SERVER_USERNAME` | 自动获取 | API 用户名 |
+| `OPENCODE_SERVER_PASSWORD` | 自动获取 | API 密码 |
+
+### 命令行参数
+
+```bash
+python wechat-mcp-server.py [选项]
+
+选项:
+  --gateway-only          仅 HTTP 网关模式
+  --opencode-url URL      手动指定 API 地址
+  --opencode-user USER    手动指定用户名
+  --opencode-pass PASS    手动指定密码
+```
+
+### 代码级配置
+
+编辑 `wechat-mcp-server.py` 中的以下常量：
+
+```python
+# Agent 模式（约第 138 行）
+_active_session_agent: str = "plan"  # 改为 "build" 使用 build 模式
+
+# AI 模型（约第 108 行）
+WECHAT_MODEL = {
+    "modelID": "DeepSeek-V4-Pro",
+    "providerID": "aedfewfwegfergertge",
+}
+
+# DEBUG 模式（约第 47 行，需自行添加）
+DEBUG = True  # 开启详细日志
+```
+
 ## 已知限制
 
 | 限制 | 原因 |
@@ -120,6 +197,8 @@
 | QR 码 90 秒过期 | iLink 安全设计 |
 | 仅文本消息 | 基础实现，可扩展 weixin-mcp 支持多媒体 |
 | 不支持并发消息到同一会话 | 已用 per-conversation 锁解决 |
+| Bot session 有过期时间 | 需定期重新扫码登录 |
+| prompt_async 需 agent 匹配 | session 的 agent 必须与 prompt_async 参数一致 |
 
 ## 技术栈
 
@@ -128,4 +207,4 @@
 | wechat-mcp daemon | Node.js | 动态 |
 | HTTP Gateway | Python aiohttp | 4100 |
 | MCP Server | Python FastMCP | stdio |
-| OpenCode API | Go | 4096 |
+| OpenCode API | Go | 动态 |

@@ -16,11 +16,210 @@ import aiohttp
 from aiohttp import web
 from fastmcp import FastMCP
 
-OPENCODE_URL = os.environ.get("OPENCODE_URL", "http://localhost:4096")
+import argparse
+import ctypes
+from ctypes import wintypes
+import struct
+import subprocess
+import platform
+import re
+
+
+if platform.system() == "Windows":
+    _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    _ntdll = ctypes.WinDLL('ntdll', use_last_error=True)
+
+    class _PROCESS_BASIC_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("ExitStatus", wintypes.LONG),
+            ("PebBaseAddress", ctypes.c_void_p),
+            ("AffinityMask", ctypes.c_ulonglong),
+            ("BasePriority", wintypes.LONG),
+            ("UniqueProcessId", ctypes.c_ulonglong),
+            ("InheritedFromUniqueProcessId", ctypes.c_ulonglong),
+        ]
+
+    def _read_process_env(pid: int, var_name: str) -> str | None:
+        """从远程进程环境变量中读取指定变量值 (Windows only)"""
+        PROCESS_QUERY_INFORMATION = 0x0400
+        PROCESS_VM_READ = 0x0010
+        h_process = _kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
+        if not h_process:
+            return None
+        try:
+            pbi = _PROCESS_BASIC_INFORMATION()
+            status = _ntdll.NtQueryInformationProcess(h_process, 0, ctypes.byref(pbi), ctypes.sizeof(pbi), None)
+            if status != 0:
+                return None
+            peb_addr = pbi.PebBaseAddress
+            pp_offset = 0x20
+            buf = ctypes.create_string_buffer(8)
+            bytes_read = ctypes.c_size_t()
+            if not _kernel32.ReadProcessMemory(h_process, ctypes.c_void_p(peb_addr + pp_offset), buf, 8, ctypes.byref(bytes_read)):
+                return None
+            proc_params_addr = struct.unpack('<Q', buf.raw)[0]
+            env_offset = 0x80
+            if not _kernel32.ReadProcessMemory(h_process, ctypes.c_void_p(proc_params_addr + env_offset), buf, 8, ctypes.byref(bytes_read)):
+                return None
+            env_addr = struct.unpack('<Q', buf.raw)[0]
+            env_size = 65536
+            env_buf = ctypes.create_string_buffer(env_size)
+            if not _kernel32.ReadProcessMemory(h_process, ctypes.c_void_p(env_addr), env_buf, env_size, ctypes.byref(bytes_read)):
+                return None
+            raw = env_buf.raw[:bytes_read.value]
+            text = raw.decode('utf-16-le', errors='replace')
+            for line in text.split('\x00'):
+                if '=' in line:
+                    key, _, value = line.partition('=')
+                    if key == var_name:
+                        return value
+            return None
+        finally:
+            _kernel32.CloseHandle(h_process)
+
+
+def _find_opencode_sidecar_pid() -> int | None:
+    """找到 OpenCode 桌面版的 sidecar 进程 PID"""
+    try:
+        system = platform.system()
+        if system == "Windows":
+            result = subprocess.run(
+                ["powershell", "-Command",
+                 "(Get-CimInstance Win32_Process -Filter \"Name='OpenCode.exe'\").ProcessId"],
+                capture_output=True, text=True, timeout=15
+            )
+            opencode_pids = [int(line.strip()) for line in result.stdout.strip().split() if line.strip().isdigit()]
+            if not opencode_pids:
+                return None
+            child_result = subprocess.run(
+                ["powershell", "-Command",
+                 "(Get-CimInstance Win32_Process).Where({$_.ParentProcessId -in @(" + ",".join(str(p) for p in opencode_pids) + ")}).ProcessId"],
+                capture_output=True, text=True, timeout=15
+            )
+            child_pids = [int(line.strip()) for line in child_result.stdout.strip().split() if line.strip().isdigit()]
+            for pid in child_pids:
+                try:
+                    env_val = _read_process_env(pid, "OPENCODE_SERVER_PASSWORD")
+                    if env_val:
+                        return pid
+                except Exception:
+                    continue
+        else:
+            result = subprocess.run(["pgrep", "-f", "opencode"], capture_output=True, text=True, timeout=10)
+            pids = [int(line.strip()) for line in result.stdout.strip().split() if line.strip().isdigit()]
+            for pid in pids:
+                try:
+                    with open(f"/proc/{pid}/environ", "rb") as f:
+                        data = f.read().decode("utf-8", errors="replace")
+                    if "OPENCODE_SERVER_PASSWORD" in data:
+                        return pid
+                except Exception:
+                    continue
+    except Exception as e:
+        print(f"[wechat-mcp-server] find sidecar PID failed: {e}", flush=True, file=sys.stderr)
+    return None
+
+
+def _find_opencode_port(sidecar_pid: int | None = None) -> int | None:
+    """自动发现 OpenCode sidecar 监听的端口"""
+    try:
+        system = platform.system()
+        if system == "Windows":
+            if sidecar_pid is None:
+                sidecar_pid = _find_opencode_sidecar_pid()
+            if sidecar_pid is None:
+                result = subprocess.run(
+                    ["powershell", "-Command", "(Get-Process -Name OpenCode -ErrorAction SilentlyContinue).Id"],
+                    capture_output=True, text=True, timeout=10
+                )
+                pids = [int(line.strip()) for line in result.stdout.strip().split() if line.strip().isdigit()]
+            else:
+                pids = [sidecar_pid]
+            if not pids:
+                return None
+            netstat = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=10)
+            for line in netstat.stdout.splitlines():
+                if "LISTENING" not in line:
+                    continue
+                for pid in pids:
+                    if line.rstrip().endswith(str(pid)):
+                        m = re.search(r"127\.0\.0\.1:(\d+)", line)
+                        if m:
+                            return int(m.group(1))
+        else:
+            result = subprocess.run(["ss", "-tlnp"], capture_output=True, text=True, timeout=10)
+            for line in result.stdout.splitlines():
+                if "OpenCode" in line or "opencode" in line:
+                    m = re.search(r"127\.0\.0\.1:(\d+)", line)
+                    if m:
+                        return int(m.group(1))
+    except Exception as e:
+        print(f"[wechat-mcp-server] auto-discover OpenCode port failed: {e}", flush=True, file=sys.stderr)
+    return None
+
+
+def _discover_opencode_password() -> str | None:
+    """从 OpenCode sidecar 进程环境变量自动读取密码"""
+    system = platform.system()
+    if system == "Windows":
+        pid = _find_opencode_sidecar_pid()
+        if pid:
+            return _read_process_env(pid, "OPENCODE_SERVER_PASSWORD")
+    else:
+        result = subprocess.run(["pgrep", "-f", "opencode"], capture_output=True, text=True, timeout=10)
+        pids = [int(line.strip()) for line in result.stdout.strip().split() if line.strip().isdigit()]
+        for pid in pids:
+            try:
+                with open(f"/proc/{pid}/environ", "rb") as f:
+                    data = f.read().decode("utf-8", errors="replace")
+                for line in data.split('\x00'):
+                    if line.startswith("OPENCODE_SERVER_PASSWORD="):
+                        return line.split("=", 1)[1]
+            except Exception:
+                continue
+    return None
+
+
+def _discover_opencode_url() -> str:
+    """自动发现或使用已有配置的 OpenCode URL"""
+    if args.opencode_url != "http://localhost:4096":
+        return args.opencode_url
+    env_url = os.environ.get("OPENCODE_URL", "")
+    if env_url and env_url != "http://localhost:4096":
+        return env_url
+    sidecar_pid = _find_opencode_sidecar_pid()
+    port = _find_opencode_port(sidecar_pid)
+    if port:
+        print(f"[wechat-mcp-server] auto-discovered OpenCode port: {port}", flush=True, file=sys.stderr)
+        return f"http://localhost:{port}"
+    print("[wechat-mcp-server] warning: cannot auto-discover OpenCode port, using default 4096", flush=True, file=sys.stderr)
+    return args.opencode_url
+
+
+def _discover_opencode_auth() -> tuple[str, str]:
+    """自动发现 OpenCode 认证凭据（优先从 sidecar 进程环境读取密码）"""
+    user = args.opencode_user or os.environ.get("OPENCODE_SERVER_USERNAME", "opencode")
+    password = args.opencode_pass or os.environ.get("OPENCODE_SERVER_PASSWORD", "")
+    if not password:
+        discovered = _discover_opencode_password()
+        if discovered:
+            print("[wechat-mcp-server] auto-discovered OpenCode password from sidecar", flush=True, file=sys.stderr)
+            password = discovered
+    return user, password
+
+parser = argparse.ArgumentParser(description="WeChat OpenCode MCP Bridge")
+parser.add_argument("--gateway-only", action="store_true", help="仅HTTP网关模式")
+parser.add_argument("--opencode-url", default=os.environ.get("OPENCODE_URL", "http://localhost:4096"), help="OpenCode REST API URL")
+parser.add_argument("--opencode-user", default=os.environ.get("OPENCODE_SERVER_USERNAME", ""), help="OpenCode API用户名")
+parser.add_argument("--opencode-pass", default=os.environ.get("OPENCODE_SERVER_PASSWORD", ""), help="OpenCode API密码")
+args, _ = parser.parse_known_args()
+
+OPENCODE_URL = _discover_opencode_url()
+OPECODE_USER, OPECODE_PASS = _discover_opencode_auth()
 GATEWAY_PORT = int(os.environ.get("GATEWAY_PORT", "4100"))
 WECHAT_MODEL = {
-    "modelID": os.environ.get("WECHAT_MODEL_ID", "claude-sonnet-4.6"),
-    "providerID": os.environ.get("WECHAT_PROVIDER_ID", "github-copilot"),
+    "modelID": os.environ.get("WECHAT_MODEL_ID", "DeepSeek-V4-Pro"),
+    "providerID": os.environ.get("WECHAT_PROVIDER_ID", "aedfewfwegfergertge"),
 }
 SESSIONS_FILE = os.path.expanduser("~/.wechat-mcp/adapter-sessions.json")
 CREDENTIALS_FILE = os.path.expanduser("~/.wechat-mcp/credentials.json")
@@ -31,10 +230,95 @@ conversation_sessions: dict[str, str] = {}
 message_history: dict[str, list] = {}
 http_client: aiohttp.ClientSession | None = None
 conversation_locks: dict[str, asyncio.Lock] = {}
+_opencode_base_url: str = OPENCODE_URL
+_opencode_auth: tuple[str, str] = (OPECODE_USER, OPECODE_PASS)
 
 
 def log(msg: str):
     print(f"[wechat-mcp-server] {msg}", flush=True, file=sys.stderr)
+
+
+MAX_RETRIES = 3
+
+async def _ensure_opencode_connection() -> bool:
+    """确保 OpenCode 连接可用。如果失败则重新发现端口和凭据并重建 http_client。"""
+    global http_client, _opencode_base_url, _opencode_auth
+    if http_client is None:
+        return await _rebuild_http_client()
+    return True
+
+
+async def _rebuild_http_client() -> bool:
+    """重新发现 OpenCode 端口/凭据并重建 http_client。返回是否成功。"""
+    global http_client, _opencode_base_url, _opencode_auth
+    import base64
+
+    if http_client is not None:
+        try:
+            await http_client.close()
+        except Exception:
+            pass
+        http_client = None
+
+    new_port = _find_opencode_port()
+    if new_port:
+        _opencode_base_url = f"http://localhost:{new_port}"
+    else:
+        _opencode_base_url = _discover_opencode_url()
+
+    user = args.opencode_user or os.environ.get("OPENCODE_SERVER_USERNAME", "opencode")
+    password = args.opencode_pass or os.environ.get("OPENCODE_SERVER_PASSWORD", "")
+    _opencode_auth = (user, password)
+
+    headers = {}
+    if user and password:
+        auth = base64.b64encode(f"{user}:{password}".encode()).decode()
+        headers["Authorization"] = f"Basic {auth}"
+
+    http_client = aiohttp.ClientSession(headers=headers)
+
+    try:
+        async with http_client.get(f"{_opencode_base_url}/session") as r:
+            r.raise_for_status()
+        log(f"OpenCode 连接成功: {_opencode_base_url}")
+        return True
+    except Exception as e:
+        log(f"OpenCode 连接失败 ({_opencode_base_url}): {e}")
+        return False
+
+
+async def _opencode_request(method: str, path: str, **kwargs) -> aiohttp.ClientResponse:
+    """向 OpenCode API 发送请求，失败时自动重试重新发现连接。"""
+    last_err = None
+    for attempt in range(1, MAX_RETRIES + 2):
+        if http_client is None:
+            ok = await _rebuild_http_client()
+            if not ok:
+                last_err = Exception("无法连接到 OpenCode")
+                continue
+        try:
+            url = f"{_opencode_base_url}{path}"
+            if method == "GET":
+                resp = await http_client.get(url, **kwargs)
+            elif method == "POST":
+                resp = await http_client.post(url, **kwargs)
+            else:
+                raise ValueError(f"不支持的 HTTP 方法: {method}")
+            resp.raise_for_status()
+            return resp
+        except (aiohttp.ClientConnectorError, aiohttp.ClientOSError, ConnectionRefusedError) as e:
+            last_err = e
+            log(f"连接失败 (尝试 {attempt}/{MAX_RETRIES + 1}): {e}")
+            ok = await _rebuild_http_client()
+            if not ok:
+                continue
+        except Exception as e:
+            last_err = e
+            if attempt < MAX_RETRIES + 1:
+                await asyncio.sleep(0.5 * attempt)
+                continue
+            raise
+    raise last_err or Exception("OpenCode 请求失败")
 
 
 def load_sessions():
@@ -56,30 +340,63 @@ def save_sessions():
         log(f"保存会话失败: {e}")
 
 
+async def _find_active_session() -> tuple[str, str] | None:
+    """找到 OpenCode 前端当前活跃的 session（有有效 directory 的），返回 (session_id, agent)"""
+    try:
+        resp = await _opencode_request("GET", "/session")
+        sessions = await resp.json()
+        for s in sessions:
+            directory = s.get("directory", "")
+            if directory and directory != "C:\\Users\\8" and not directory.startswith("Users"):
+                agent = s.get("agent", "plan")
+                if not agent:
+                    agent = "plan"
+                log(f"找到活跃 session: {s['id']} agent={agent} dir={directory}")
+                return s["id"], agent
+    except Exception as e:
+        log(f"查找活跃 session 失败: {e}")
+    return None
+
+_active_session_id: str | None = None
+_active_session_agent: str = "plan"
+
 async def get_or_create_session(conv_id: str) -> str:
+    global _active_session_id, _active_session_agent
+    await _ensure_opencode_connection()
     if conv_id in conversation_sessions:
         return conversation_sessions[conv_id]
-    async with http_client.post(f"{OPENCODE_URL}/session") as r:
-        r.raise_for_status()
-        data = await r.json()
-    session_id = data["id"]
+    if _active_session_id is None:
+        result = await _find_active_session()
+        if result:
+            _active_session_id, _active_session_agent = result
+    if _active_session_id:
+        session_id = _active_session_id
+        log(f"复用活跃 session: {conv_id[:8]} -> {session_id} (agent={_active_session_agent})")
+    else:
+        resp = await _opencode_request(
+            "POST", "/session",
+            json={"projectID": "global", "agent": "build"},
+        )
+        data = await resp.json()
+        session_id = data["id"]
+        log(f"新建会话: {conv_id[:8]} -> {session_id}")
     conversation_sessions[conv_id] = session_id
     save_sessions()
-    log(f"新建会话: {conv_id[:8]} -> {session_id}")
     return session_id
 
 
 async def send_to_opencode(session_id: str, message: str) -> str:
-    async with http_client.get(f"{OPENCODE_URL}/session/{session_id}/message") as r:
-        raw = await r.read()
+    await _ensure_opencode_connection()
+
+    resp = await _opencode_request("GET", f"/session/{session_id}/message")
+    raw = await resp.read()
     msgs_before = json.loads(raw, strict=False)
     ids_before = {m["info"]["id"] for m in msgs_before}
 
-    async with http_client.post(
-        f"{OPENCODE_URL}/session/{session_id}/prompt_async",
-        json={"model": WECHAT_MODEL, "parts": [{"type": "text", "text": message}]},
-    ) as r:
-        r.raise_for_status()
+    resp = await _opencode_request(
+        "POST", f"/session/{session_id}/prompt_async",
+        json={"model": WECHAT_MODEL, "agent": _active_session_agent, "parts": [{"type": "text", "text": message}]},
+    )
     log(f"消息已发送 -> {session_id}")
 
     deadline = time.time() + 180
@@ -87,8 +404,8 @@ async def send_to_opencode(session_id: str, message: str) -> str:
     while time.time() < deadline:
         await asyncio.sleep(2)
         try:
-            async with http_client.get(f"{OPENCODE_URL}/session/status") as r:
-                statuses = await r.json()
+            resp = await _opencode_request("GET", "/session/status")
+            statuses = await resp.json()
             if session_id not in statuses:
                 log("session 已从 status 消失，等待写入...")
                 went_missing = True
@@ -101,8 +418,8 @@ async def send_to_opencode(session_id: str, message: str) -> str:
     await asyncio.sleep(3 if went_missing else 0.5)
 
     for _ in range(15):
-        async with http_client.get(f"{OPENCODE_URL}/session/{session_id}/message") as r:
-            raw = await r.read()
+        resp = await _opencode_request("GET", f"/session/{session_id}/message")
+        raw = await resp.read()
         msgs_now = json.loads(raw, strict=False)
         new_msgs = [
             m for m in msgs_now
@@ -115,8 +432,8 @@ async def send_to_opencode(session_id: str, message: str) -> str:
             ).strip() or "(空回复)"
         await asyncio.sleep(1)
 
-    async with http_client.get(f"{OPENCODE_URL}/session/{session_id}/message") as r:
-        raw = await r.read()
+    resp = await _opencode_request("GET", f"/session/{session_id}/message")
+    raw = await resp.read()
     msgs_now = json.loads(raw, strict=False)
     new_msgs = [
         m for m in msgs_now
@@ -194,6 +511,7 @@ async def handle_health(request: web.Request) -> web.Response:
 
 async def handle_share_qr(request: web.Request) -> web.Response:
     """生成即时有效的 bot 分享 QR 码（~90 秒内有效）"""
+    await _ensure_opencode_connection()
     base = "https://ilinkai.weixin.qq.com"
     bot_type = "3"
     auth_token = os.environ.get("WECHAT_MCP_GATEWAY_TOKEN", "")
@@ -243,7 +561,9 @@ async def handle_share_qr(request: web.Request) -> web.Response:
 
 async def start_gateway(loop: asyncio.AbstractEventLoop):
     global http_client
-    http_client = aiohttp.ClientSession()
+    ok = await _rebuild_http_client()
+    if not ok:
+        log("警告: 初始 OpenCode 连接失败，将在首次请求时重试")
     load_sessions()
 
     app = web.Application()
@@ -258,8 +578,8 @@ async def start_gateway(loop: asyncio.AbstractEventLoop):
         await site.start()
         log(f"HTTP gateway 已启动 port={GATEWAY_PORT}")
     except OSError as e:
-        if e.errno == 98:
-            log(f"port {GATEWAY_PORT} 已被占用以 MCP-only 模式运行")
+        if e.errno in (48, 98, 10048):
+            log(f"port {GATEWAY_PORT} 已被占用以 MCP-only 模式运行（网关将由已有进程提供）")
         else:
             raise
 
@@ -275,8 +595,7 @@ async def wechat_send(conversation_id: str, text: str) -> str:
         conversation_id: 微信会话 ID（可从 wechat_conversations 获取）
         text: 要发送的消息内容
     """
-    if http_client is None:
-        return "错误: HTTP 客户端未初始化"
+    await _ensure_opencode_connection()
     try:
         session_id = await get_or_create_session(conversation_id)
         reply = await send_to_opencode(session_id, text)
@@ -355,7 +674,7 @@ async def wechat_setup(force: bool = False) -> str:
 
 
 async def _main():
-    gateway_only = "--gateway-only" in sys.argv
+    gateway_only = args.gateway_only
     await start_gateway(asyncio.get_event_loop())
     if gateway_only:
         log("仅 HTTP gateway 模式（systemd service）")
@@ -366,7 +685,6 @@ async def _main():
 
 
 if __name__ == "__main__":
-    import sys
-    mode = "gateway-only" if "--gateway-only" in sys.argv else "mcp+gateway"
-    log(f"启动 WeChat MCP Server（mode={mode}）")
+    mode = "gateway-only" if args.gateway_only else "mcp+gateway"
+    log(f"启动 WeChat MCP Server（mode={mode} OpenCode API={OPENCODE_URL} auth={'yes' if OPECODE_USER else 'no'}）")
     asyncio.run(_main())
