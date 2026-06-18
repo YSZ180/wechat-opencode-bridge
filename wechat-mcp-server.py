@@ -308,7 +308,7 @@ def wechat_history(conversation_id: str, limit: int = 20) -> list[dict]:
 async def wechat_setup(force: bool = False) -> str:
     """
     触发微信扫码登录。在 Windows 上弹出二维码窗口，用户扫码后自动保存凭证。
-    调用后等待用户扫码完成，返回登录结果。
+    调用后立即返回，不会等待扫码完成。扫码完成后请告知 AI。
     Args:
         force: 是否强制重新登录（忽略已有凭证）
     """
@@ -337,52 +337,21 @@ async def wechat_setup(force: bool = False) -> str:
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.DEVNULL,
         )
-
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=600
-            )
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return "错误: 登录超时（超过 10 分钟），请重试"
-
-        output = stdout.decode("utf-8").strip()
-        err_output = stderr.decode("utf-8").strip()
-
-        if proc.returncode != 0:
-            log(f"子进程退出码: {proc.returncode}")
-            if err_output:
-                log(f"stderr: {err_output}")
-            try:
-                data = json.loads(output)
-                return f"登录失败: {data.get('message', data.get('error', '未知错误'))}"
-            except json.JSONDecodeError:
-                return f"登录失败: {output or err_output or '未知错误'}"
-
-        try:
-            data = json.loads(output)
-        except json.JSONDecodeError:
-            log(f"无法解析子进程输出: {output}")
-            return f"无法解析登录结果: {output[:200]}"
-
-        if data.get("success"):
-            return (
-                f"微信登录成功！\n"
-                f"  Account ID: {data.get('accountId')}\n"
-                f"  User ID:    {data.get('userId', 'N/A')}"
-            )
-        else:
-            return f"登录失败: {data.get('message', data.get('error', '未知错误'))}"
-
     except FileNotFoundError:
         return f"错误: 找不到 Python 解释器 ({sys.executable})"
     except Exception as e:
         log(f"wechat_setup 异常: {e}")
         return f"登录过程异常: {e}"
+
+    return (
+        "✅ 微信扫码窗口已弹出，请使用手机微信扫描屏幕上的二维码完成登录。\n"
+        "⏳ 扫码窗口会自动检测登录状态，登录成功后凭证将自动保存。\n"
+        "💡 登录完成后，请告诉我你已经登录成功。"
+    )
 
 
 async def _main():
